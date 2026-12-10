@@ -1,64 +1,135 @@
-"""DailyDialog loading, BPE tokenizer and batching."""
-import torch
 from datasets import load_dataset
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+import json
+from torch.utils.data import Dataset,DataLoader
+from tokenizer import tokenizer, END_ID, PAD_ID
+import torch
+dataset = load_dataset(
+    "parquet",
+    data_files={
+        "train": "https://huggingface.co/datasets/roskoN/dailydialog/resolve/61df2d54196798cc2b65a4ee3046fedbb3c9fb8a/full/dailydialog-train.parquet",
+        "validation": "https://huggingface.co/datasets/roskoN/dailydialog/resolve/61df2d54196798cc2b65a4ee3046fedbb3c9fb8a/full/dailydialog-validation.parquet",
+        "test": "https://huggingface.co/datasets/roskoN/dailydialog/resolve/61df2d54196798cc2b65a4ee3046fedbb3c9fb8a/full/dailydialog-test.parquet"
+    }
+)
 
-BASE_URL = ("https://huggingface.co/datasets/roskoN/dailydialog/resolve/"
-            "61df2d54196798cc2b65a4ee3046fedbb3c9fb8a/full")
-SPECIAL_TOKENS = ["<pad>", "<unk>", "<bos>", "<eos>",
-                  "<|speaker1|>", "<|speaker2|>", "<|end_dialog|>"]
 
 
-def clean(s):
-    s = s.strip().replace(" ’ ", "'").replace("’", "'")
-    for p in [" .", " ,", " ?", " !", " ;", " :"]:
-        s = s.replace(p, p[1])
-    return " ".join(s.split())
 
+def format_dialog(item):
+    utterances = item["utterances"]
 
-def format_dialog(utterances):
     lines = []
+
     for i, sentence in enumerate(utterances):
-        sentence = clean(sentence)
+        speaker = "speaker1" if i % 2 == 0 else "speaker2"
+
+        sentence = sentence.strip()
+
         if sentence:
-            speaker = "speaker1" if i % 2 == 0 else "speaker2"
             lines.append(f"<|{speaker}|> {sentence}")
+
     lines.append("<|end_dialog|>")
-    return "\n".join(lines)
+
+    return {
+        "id": item["id"],
+        "text": "\n".join(lines)
+    }
 
 
-def load_dialogs():
-    """Return {split: list of formatted dialogs}."""
-    splits = ["train", "validation", "test"]
-    files = {s: f"{BASE_URL}/dailydialog-{s}.parquet" for s in splits}
-    dataset = load_dataset("parquet", data_files=files)
-    return {s: [format_dialog(x["utterances"]) for x in dataset[s]] for s in splits}
+# حفظ تقسیم‌بندی اصلی دیتاست
+for split in ["train", "validation", "test"]:
+
+    with open(f"{split}.jsonl", "w", encoding="utf-8") as f:
+
+        for item in dataset[split]:
+
+            sample = format_dialog(item)
+
+            f.write(
+                json.dumps(sample, ensure_ascii=False) + "\n"
+            )
+
+litr = []
+with open("train.jsonl", "r", encoding="utf-8") as file:
+  for i in range(11118):
+
+    line = file.readline()
+    data = json.loads(line)
+    litr.append(data['text'])
+
+liva = []
+
+with open("validation.jsonl", "r", encoding="utf-8") as file:
+    for line in file:
+        line = line.strip()
+
+        if not line:
+            continue
+
+        data = json.loads(line)
+        liva.append(data["text"])
+
+lite = []
+
+with open("test.jsonl", "r", encoding="utf-8") as file:
+    for line in file:
+        line = line.strip()
+
+        if not line:
+            continue
+
+        data = json.loads(line)
+        lite.append(data["text"])
 
 
-def train_tokenizer(texts, vocab_size):
-    tokenizer = Tokenizer(models.BPE(unk_token="<unk>"))
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tokenizer.decoder = decoders.ByteLevel()
-    trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size,
-        special_tokens=SPECIAL_TOKENS,
-        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
-    )
-    tokenizer.train_from_iterator(texts, trainer)
-    return tokenizer
 
+class GPT_dataset(Dataset):
 
-def encode(texts, tokenizer, max_length):
-    # one extra token for the input/target shift
-    return [e.ids[: max_length + 1] for e in tokenizer.encode_batch(texts)]
+    def __init__(self, data_list, tokenizer, max_length=256):
+        super().__init__()
+        self.data = data_list
+        self.tokenizer = tokenizer
+        self.max_length = max_length
 
+    def __len__(self):
+        return len(self.data)
 
-def make_collate(pad_id):
-    def collate(batch):
-        max_len = max(len(b) for b in batch)
-        ids = torch.full((len(batch), max_len), pad_id, dtype=torch.long)
-        for i, b in enumerate(batch):
-            ids[i, : len(b)] = torch.tensor(b, dtype=torch.long)
-        x, y = ids[:, :-1], ids[:, 1:]
-        return x, y, x != pad_id
-    return collate
+    def __getitem__(self, idx):
+
+        encodings = self.tokenizer.encode(self.data[idx]).ids
+
+        encodings = encodings[:self.max_length + 1]
+
+        if len(encodings) < self.max_length + 1:
+            encodings.append(END_ID)
+
+        x = encodings[:-1]
+        y = encodings[1:]
+
+        pad_length = self.max_length - len(x)
+
+        x = x + [PAD_ID] * pad_length
+        y = y + [PAD_ID] * pad_length
+
+        mask = [1 if token != PAD_ID else 0 for token in x]
+
+        return (
+            torch.tensor(x, dtype=torch.long),
+            torch.tensor(y, dtype=torch.long),
+            torch.tensor(mask, dtype=torch.bool)
+        )
+
+dataset_train = GPT_dataset(litr, tokenizer)
+data_loader_tr = DataLoader(
+    dataset_train,
+    batch_size=16,
+    shuffle=True
+)
+
+dataset_valid = GPT_dataset(liva, tokenizer)
+data_loader_val = DataLoader(
+    dataset_valid,
+    batch_size=16,
+    shuffle=False
+)
+

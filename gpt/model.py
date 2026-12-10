@@ -1,81 +1,303 @@
-"""A small GPT-style Transformer decoder."""
 import torch
+import math
 import torch.nn as nn
-import torch.nn.functional as F
 
+class PositionalEncoding(nn.Module):
+
+    def __init__(self, d_model, max_length=256):
+        super().__init__()
+
+        self.d_model = d_model
+        self.max_length = max_length
+
+        # ساخت ماتریس پوزیشنال
+        pe = torch.zeros(max_length, d_model)
+
+        # موقعیت کلمات
+        position = torch.arange(max_length).unsqueeze(1)
+
+        # فرمول تقسیم کننده
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2) *
+            (-math.log(10000.0) / d_model)
+        )
+
+        # محاسبه سینوس
+        pe[:, 0::2] = torch.sin(position * div_term)
+
+        # محاسبه کسینوس
+        pe[:, 1::2] = torch.cos(
+            position * div_term[:pe[:, 1::2].shape[1]]
+        )
+
+        self.pe = pe.unsqueeze(0)
+        self.register_buffer("PE",self.pe)
+
+    def forward(self, embeddings):
+
+        seq_length = embeddings.size(1)
+
+        # اضافه کردن اطلاعات موقعیت به امبدینگ
+        return embeddings + self.PE[:, :seq_length, :].to(
+            embeddings.device
+        )
 
 class MultiHeadSelfAttention(nn.Module):
-    def __init__(self, dim, num_heads, dropout):
-        super().__init__()
-        assert dim % num_heads == 0
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
-        self.dropout = dropout
-        self.qkv = nn.Linear(dim, 3 * dim)
-        self.proj = nn.Linear(dim, dim)
-        self.resid_drop = nn.Dropout(dropout)
 
-    def forward(self, x, attn_mask):
-        B, T, C = x.shape
-        q, k, v = (
-            t.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
-            for t in self.qkv(x).chunk(3, dim=-1)
+    def __init__(self, d_model, num_heads):
+
+        super().__init__()
+
+        assert d_model % num_heads == 0
+
+        self.d_model = d_model
+        self.num_heads = num_heads
+
+        # ابعاد هر Head
+        self.head_dim = d_model // num_heads
+
+        # ساخت Q و K و V
+        self.query = nn.Linear(d_model, d_model)
+        self.key = nn.Linear(d_model, d_model)
+        self.value = nn.Linear(d_model, d_model)
+
+        # لایه ترکیب خروجی Head ها
+        self.fc_out = nn.Linear(d_model, d_model)
+
+
+    def forward(self, x, mask):
+
+        batch_size, seq_length, _ = x.shape
+
+        # Q, K, V
+        Q = self.query(x)
+        K = self.key(x)
+        V = self.value(x)
+
+        # تقسیم Head ها
+        Q = Q.view(
+            batch_size, seq_length,
+            self.num_heads, self.head_dim
+        ).transpose(1, 2)
+
+        K = K.view(
+            batch_size, seq_length,
+            self.num_heads, self.head_dim
+        ).transpose(1, 2)
+
+        V = V.view(
+            batch_size, seq_length,
+            self.num_heads, self.head_dim
+        ).transpose(1, 2)
+
+        # Attention Scores
+        scores = torch.matmul(
+            Q, K.transpose(-2, -1)
         )
-        out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=attn_mask,
-            dropout_p=self.dropout if self.training else 0.0,
+
+        scores = scores / math.sqrt(self.head_dim)
+
+        # Causal Mask
+        causal_mask = torch.tril(
+            torch.ones(
+                seq_length,
+                seq_length,
+                device=x.device,
+                dtype=torch.bool
+            )
         )
-        out = out.transpose(1, 2).contiguous().view(B, T, C)
-        return self.resid_drop(self.proj(out))
+
+        # Padding Mask
+        padding_mask = mask[:, None, None, :].bool()
+
+        # ترکیب دو ماسک
+        combined_mask = (
+            causal_mask[None, None, :, :]
+            & padding_mask
+        )
+
+        # اعمال ماسک ترکیبی
+        scores = scores.masked_fill(
+            ~combined_mask,
+            torch.finfo(scores.dtype).min
+        )
+
+        # Softmax
+        attention_weights = torch.softmax(
+            scores,
+            dim=-1
+        )
+
+        # Attention Output
+        output = torch.matmul(
+            attention_weights, V
+        )
+
+        # ترکیب Head ها
+        output = output.transpose(1, 2).contiguous()
+
+        output = output.view(
+            batch_size,
+            seq_length,
+            self.d_model
+        )
+
+        output = self.fc_out(output)
+
+        return output, attention_weights
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, dim, num_heads, dropout):
+
+    def __init__(self, dim, num_heads, dropout=0.1):
+
         super().__init__()
-        self.ln1 = nn.LayerNorm(dim)
-        self.att = MultiHeadSelfAttention(dim, num_heads, dropout)
-        self.ln2 = nn.LayerNorm(dim)
-        self.ffn = nn.Sequential(
-            nn.Linear(dim, 4 * dim), nn.GELU(),
-            nn.Linear(4 * dim, dim), nn.Dropout(dropout),
+
+        # بخش اول: Multi-Head Self-Attention
+        self.att = MultiHeadSelfAttention(
+            d_model=dim,
+            num_heads=num_heads
         )
 
-    def forward(self, x, attn_mask):
-        x = x + self.att(self.ln1(x), attn_mask)
-        return x + self.ffn(self.ln2(x))
+        # نرمال سازی قبل از Attention
+        self.ln1 = nn.LayerNorm(dim)
+        self.ln2 = nn.LayerNorm(dim)
 
+        # بخش دوم: Feed Forward Network
+        self.ffn = nn.Sequential(
+
+            # dim -> dim * 4
+            nn.Linear(dim, dim * 4),
+
+            # تابع فعال سازی
+            nn.GELU(),
+
+            # Dropout
+            nn.Dropout(dropout),
+
+            # dim * 4 -> dim
+            nn.Linear(dim * 4, dim)
+
+        )
+
+        # نرمال سازی قبل از FFN
+        self.norm2 = nn.LayerNorm(dim)
+
+        # Dropout خروجی
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x, mask):
+        residual = x
+        x = self.ln1(x)
+
+        # بخش اول: Attention
+        att_output, weights = self.att(
+            x,
+            mask
+        )
+
+        # Residual Connection + LayerNorm
+        x = residual + self.dropout(att_output)
+        residual = x
+
+        x = self.ln2(x)
+
+
+        # بخش دوم: Feed Forward
+        ff_output = self.ffn(x)
+
+        # Residual Connection + LayerNorm
+        x = residual + self.dropout(ff_output)
+
+
+        return x, weights
 
 class GPT(nn.Module):
-    def __init__(self, vocab_size, dim=256, num_heads=8, num_layers=4,
-                 max_length=256, dropout=0.2):
-        super().__init__()
-        self.max_length = max_length
-        self.tok_emb = nn.Embedding(vocab_size, dim)
-        self.pos_emb = nn.Embedding(max_length, dim)
-        self.drop = nn.Dropout(dropout)
-        self.blocks = nn.ModuleList(
-            [TransformerBlock(dim, num_heads, dropout) for _ in range(num_layers)]
-        )
-        self.norm = nn.LayerNorm(dim)
-        self.lm_head = nn.Linear(dim, vocab_size, bias=False)
-        self.apply(self._init_weights)
-        self.lm_head.weight = self.tok_emb.weight  # weight tying
 
-    @staticmethod
-    def _init_weights(m):
-        if isinstance(m, (nn.Linear, nn.Embedding)):
-            nn.init.normal_(m.weight, mean=0.0, std=0.02)
-        if isinstance(m, nn.Linear) and m.bias is not None:
-            nn.init.zeros_(m.bias)
+    def __init__(
+        self,
+        vocab_size,
+        dim=256,
+        num_heads=8,
+        num_layers=4,
+        max_length=256,
+        dropout=0.1
+    ):
+
+        super().__init__()
+
+        self.dim = dim
+        self.max_length = max_length
+
+        # 1. Token Embedding
+        self.embedding = nn.Embedding(
+            vocab_size,
+            dim
+        )
+
+        # 2. Positional Encoding
+        self.positional = PositionalEncoding(
+            d_model=dim,
+            max_length=max_length
+        )
+
+        # 3. Dropout
+        self.dropout = nn.Dropout(dropout)
+
+        # 4. ساخت چند Transformer Block
+        self.blocks = nn.ModuleList([
+
+            TransformerBlock(
+                dim=dim,
+                num_heads=num_heads,
+                dropout=dropout
+            )
+
+            for _ in range(num_layers)
+
+        ])
+
+        # 5. Final LayerNorm
+        self.norm = nn.LayerNorm(dim)
+
+        # 6. خروجی مدل
+        self.lm_head = nn.Linear(
+            dim,
+            vocab_size
+        )
 
     def forward(self, tokens, mask):
-        T = tokens.shape[1]
-        if T > self.max_length:
-            raise ValueError(f"Input length {T} exceeds max_length {self.max_length}")
-        pos = torch.arange(T, device=tokens.device)
-        x = self.drop(self.tok_emb(tokens) + self.pos_emb(pos)[None])
-        causal = torch.tril(torch.ones(T, T, dtype=torch.bool, device=tokens.device))
-        attn_mask = causal[None, None] & mask[:, None, None, :].bool()
+
+        # Token Embedding
+        x = self.embedding(tokens)
+
+        # Positional Encoding
+        x = self.positional.forward(x)
+
+        # Dropout
+        x = self.dropout(x)
+
+        # عبور از Transformer Blocks
         for block in self.blocks:
-            x = block(x, attn_mask)
-        return self.lm_head(self.norm(x))
+
+            x, weights = block(
+                x,
+                mask
+            )
+
+        # نرمال سازی نهایی
+        x = self.norm(x)
+
+        # تبدیل به امتیاز توکن ها
+        logits = self.lm_head(x)
+
+        return logits
+
+model = GPT(
+    vocab_size=8000,
+    dim=256,
+    num_heads=8,
+    num_layers=4,
+    max_length=256,
+    dropout=0.1
+)
